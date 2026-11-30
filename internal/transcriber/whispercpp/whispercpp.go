@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -136,7 +137,27 @@ func (a *Adapter) Transcribe(ctx context.Context, req transcriber.Request, onPro
 		// word timestamps drift. -nfa keeps DTW on at some speed cost.
 		dtwArgs = []string{"-nfa", "-dtw", a.cfg.DTWPreset}
 	}
-	data, vad, err := a.run(ctx, append(args, dtwArgs...), outPrefix, onProgress)
+	tr, err := a.decode(ctx, req, args, dtwArgs, outPrefix, onProgress)
+	if err != nil {
+		return nil, err
+	}
+	if spans := detectLoops(tr.Segments); len(spans) > 0 {
+		a.fixLoops(ctx, req, tr, spans, args, dtwArgs, outPrefix)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return &transcriber.Result{
+		Transcription: tr,
+		ModelUsed:     a.cfg.ID,
+		Duration:      time.Since(start),
+	}, nil
+}
+
+// decode runs whisper-cli once and parses its output, falling back to a run
+// without DTW when whisper.cpp aborts on it.
+func (a *Adapter) decode(ctx context.Context, req transcriber.Request, args, dtwArgs []string, outPrefix string, onProgress transcriber.ProgressFunc) (*transcriber.Transcription, error) {
+	data, vad, err := a.run(ctx, append(slices.Clone(args), dtwArgs...), outPrefix, onProgress)
 	if err != nil && dtwArgs != nil && isDTWShortWindowAbort(err) {
 		// whisper.cpp bug: see isDTWShortWindowAbort. The run is lost, so do
 		// it again without DTW; word timing falls back to whisper's own token
@@ -148,15 +169,36 @@ func (a *Adapter) Transcribe(ctx context.Context, req transcriber.Request, onPro
 	if err != nil {
 		return nil, err
 	}
-	tr, err := parseJSON(data, req.Language, vad)
-	if err != nil {
-		return nil, err
+	return parseJSON(data, req.Language, vad)
+}
+
+// fixLoops redoes the run without rolling context and takes, per looping span,
+// whichever run repeats less; loops left after that are collapsed. A failed
+// retry keeps the first run.
+func (a *Adapter) fixLoops(ctx context.Context, req transcriber.Request, tr *transcriber.Transcription, spans []span, args, dtwArgs []string, outPrefix string) {
+	total := 0.0
+	for _, sp := range spans {
+		total += sp.End - sp.Start
 	}
-	return &transcriber.Result{
-		Transcription: tr,
-		ModelUsed:     a.cfg.ID,
-		Duration:      time.Since(start),
-	}, nil
+	slog.Warn("whisper.cpp repeated itself; retrying without rolling context",
+		"model", a.cfg.ID, "input", req.InputPath, "spans", len(spans), "seconds", int(total))
+
+	// Progress already reached 100%; a second 0..100 would run backwards.
+	retry, err := a.decode(ctx, req, append(slices.Clone(args), noContextArgs(req.Prompt)...), dtwArgs, outPrefix, nil)
+	switch {
+	case err != nil:
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Warn("whisper.cpp loop retry failed; keeping the first run", "model", a.cfg.ID, "err", err)
+	default:
+		tr.Segments = splice(tr.Segments, retry.Segments, spans)
+	}
+	if left := detectLoops(tr.Segments); len(left) > 0 {
+		slog.Warn("whisper.cpp loop survived the retry; collapsing repeats", "model", a.cfg.ID, "spans", len(left))
+		tr.Segments = collapseLoops(tr.Segments, left)
+	}
+	renumber(tr)
 }
 
 // dtwShortWindowAssert is the assertion whisper.cpp (checked in v1.8.6) hits
@@ -165,6 +207,8 @@ func (a *Adapter) Transcribe(ctx context.Context, req transcriber.Request, onPro
 // (width 7) needs more than 7 audio tokens = n_frames/2. With VAD the input is
 // the concatenated speech, so this fires whenever the total speech comes to a
 // multiple of 30 s plus 100–150 ms. whisper-cli then dies with SIGABRT.
+// v1.9 narrows the filter instead; the fallback stays for older binaries
+// (e.g. a local whisper-cli).
 const dtwShortWindowAssert = "filter_width < a->ne[2]"
 
 func isDTWShortWindowAbort(err error) bool {
