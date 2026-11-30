@@ -20,7 +20,7 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
   # Keep in sync with docker-compose.yml / .env.example.
-  BASE_IMAGE: ghcr.io/${{ github.repository_owner }}/whisper-cuda:v1.8.6-cuda12.6.3
+  BASE_IMAGE: ghcr.io/${{ github.repository_owner }}/whisper-cuda:v1.9.6-cuda12.6.3
 
 jobs:
   test:

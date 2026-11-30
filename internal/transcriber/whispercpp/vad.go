@@ -12,7 +12,10 @@ import (
 // they stay in the shortened timeline. whisper-cli logs every segment's
 // position in both timelines, which is enough to map tokens back exactly.
 //
-// Buffer layout from whisper.cpp v1.8.6 src/whisper.cpp (whisper_vad).
+// Buffer layout from whisper.cpp src/whisper.cpp (whisper_vad), unchanged
+// from v1.8.6 to v1.9.6. whisper-cli's -ojf still writes token offsets in the
+// VAD timeline in v1.9.6 (only the library's whisper_full_get_token_t0/t1 map
+// them back), so the mapping here is still needed.
 const (
 	vadOverlapSec = 0.10 // -vo / vad_samples_overlap default; we never pass -vo
 	vadSilenceSec = 0.10 // hardcoded in whisper.cpp

@@ -14,7 +14,7 @@ name: whisper-base
 #    accidental re-trigger costs seconds instead of half an hour. Pass
 #    `force: true` (or bump a version) to republish.
 #
-# The tag encodes both versions, e.g. v1.8.6-cuda12.6.3, so bumping either one
+# The tag encodes both versions, e.g. v1.9.6-cuda12.6.3, so bumping either one
 # produces a new image; BASE_IMAGE in .env / docker-compose.yml / image.yml
 # selects it. Pin the versioned tag — nothing should depend on `latest`.
 #
@@ -32,7 +32,7 @@ on:
     inputs:
       whisper_ref:
         description: whisper.cpp git ref (tag or 40-char SHA)
-        default: v1.8.6
+        default: v1.9.6
       cuda_version:
         description: CUDA version (must match a nvidia/cuda image tag)
         default: 12.6.3
@@ -52,7 +52,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      WHISPER_REF: ${{ inputs.whisper_ref || 'v1.8.6' }}
+      WHISPER_REF: ${{ inputs.whisper_ref || 'v1.9.6' }}
       CUDA_VERSION: ${{ inputs.cuda_version || '12.6.3' }}
       CUDA_ARCHS: ${{ inputs.cuda_archs || '86' }}
     permissions:

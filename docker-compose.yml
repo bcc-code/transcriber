@@ -19,7 +19,7 @@ services:
       args:
         # Prebuilt whisper.cpp/CUDA base. Bump this to change whisper or CUDA
         # versions; it is built separately by .github/workflows/whisper-base.yml.
-        BASE_IMAGE: ${BASE_IMAGE:-ghcr.io/bcc-code/whisper-cuda:v1.8.6-cuda12.6.3}
+        BASE_IMAGE: ${BASE_IMAGE:-ghcr.io/bcc-code/whisper-cuda:v1.9.6-cuda12.6.3}
     restart: unless-stopped
     # The transcriber asks qwen-asr at boot whether to register its model, so
     # start it first. Only started, not healthy: it answers before its model loads.

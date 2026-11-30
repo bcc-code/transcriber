@@ -9,7 +9,7 @@
 #
 # Build and publish (see .github/workflows/whisper-base.yml):
 #   docker build -f Dockerfile.whisper \
-#     -t ghcr.io/bcc-code/whisper-cuda:v1.8.6-cuda12.6.3 .
+#     -t ghcr.io/bcc-code/whisper-cuda:v1.9.6-cuda12.6.3 .
 #
 # NOTE: this image requires an NVIDIA GPU and driver at runtime. whisper-cli is
 # dynamically linked against libcuda.so.1, which the NVIDIA Container Toolkit
@@ -22,7 +22,7 @@ ARG CUDA_VERSION=12.6.3
 
 # ---- Stage 1: build whisper.cpp (whisper-cli) with the CUDA backend ----
 FROM --platform=linux/${ARCH} nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04 AS whisper-build
-ARG WHISPER_CPP_REF=v1.8.6
+ARG WHISPER_CPP_REF=v1.9.6
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake git ca-certificates pkg-config \
         libopenblas-dev \

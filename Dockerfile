@@ -14,7 +14,7 @@
 # whisper-cli; see README.md.
 
 ARG ARCH=amd64
-ARG BASE_IMAGE=ghcr.io/bcc-code/whisper-cuda:v1.8.6-cuda12.6.3
+ARG BASE_IMAGE=ghcr.io/bcc-code/whisper-cuda:v1.9.6-cuda12.6.3
 
 # ---- Stage 1: build frontend (Nuxt → static) ----
 # Runs on the build host's native arch: the output is platform-independent
