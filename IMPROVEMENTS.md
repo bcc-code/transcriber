@@ -3,6 +3,8 @@
 Working notes for hardening this into a production API-first service that
 backs a VOD pipeline. Ordered roughly by ROI for that use case; the
 chunking work for long-form audio is already in `internal/transcriber/chunked`.
+Transcript quality issues measured against Mediabanken are in
+[ASR_ERRORS.md](ASR_ERRORS.md).
 
 ## Network access control
 
