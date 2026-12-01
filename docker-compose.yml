@@ -45,6 +45,15 @@ services:
       - "-state-db=/var/lib/transcriber/state.db"
       - "-retention=${RETENTION:-168h}"
       - "-log-format=${LOG_FORMAT:-json}"
+      # bcc-media-flows' Transcribe activity, served straight from Temporal.
+      # Empty TEMPORAL_HOST_PORT leaves it off. Every mount named in DRIVES must
+      # be visible in the container at that path (see volumes below).
+      - "-temporal-host-port=${TEMPORAL_HOST_PORT:-}"
+      - "-temporal-namespace=${TEMPORAL_NAMESPACE:-default}"
+      - "-temporal-task-queue=${TEMPORAL_TASK_QUEUE:-transcribe}"
+      - "-temporal-identity=${TEMPORAL_IDENTITY:-}"
+      - "-temporal-activities=${TEMPORAL_ACTIVITIES:-0}"
+      - "-drives=${DRIVES:-isilon=/mnt/isilon,temp=/mnt/temp,filecatalyst=/mnt/filecatalyst}"
 
     # Optional ElevenLabs Scribe backend; registered only when the key is set.
     environment:

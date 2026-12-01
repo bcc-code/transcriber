@@ -16,6 +16,7 @@ import (
 	"transcriber/internal/api"
 	"transcriber/internal/callback"
 	"transcriber/internal/jobs"
+	"transcriber/internal/temporalworker"
 	"transcriber/internal/transcriber"
 	"transcriber/internal/version"
 	"transcriber/internal/web"
@@ -37,6 +38,12 @@ func main() {
 	logFormat := flag.String("log-format", "text", "log handler: text (human-readable, dev) or json (structured, prod)")
 	scratchDir := flag.String("scratch-dir", "", "directory for per-job scratch space (extracted audio chunks, raw model output); empty uses the OS temp dir. Keep this on local disk, not network storage")
 	keepWorkDirs := flag.Bool("keep-work-dirs", false, "retain per-job scratch directories after completion for debugging; they are large (~115 MB per hour of audio)")
+	temporalHostPort := flag.String("temporal-host-port", "", "Temporal frontend (host:port). When set, the transcriber serves bcc-media-flows' Transcribe activity itself; empty disables Temporal")
+	temporalNamespace := flag.String("temporal-namespace", "default", "Temporal namespace")
+	temporalTaskQueue := flag.String("temporal-task-queue", "transcribe", "Temporal task queue the Transcribe activity is served on")
+	temporalIdentity := flag.String("temporal-identity", "", "worker identity shown in Temporal; empty uses transcriber@<hostname>")
+	temporalActivities := flag.Int("temporal-activities", 0, "cap on Transcribe activities held at once, cloud models included; local-model tasks are only taken while the local pool has a free worker. <= 0 uses -workers + -remote-workers")
+	drivesSpec := flag.String("drives", "isilon=/mnt/isilon,temp=/mnt/temp,filecatalyst=/mnt/filecatalyst", "where each bcc-media-flows drive is mounted here, as name=/mount,...; used to resolve the paths in Temporal activities")
 	whisperNoGPU := flag.Bool("whispercpp-no-gpu", false, "pass `-ng` to whisper-cli, forcing the CPU backend (use on hosts without a real GPU, e.g. Docker-on-Mac)")
 	flag.Parse()
 
@@ -122,6 +129,54 @@ func main() {
 	remotePool.Start(ctx)
 
 	srv := api.NewServer(store, queue, remoteQueue, registry, defaultPrompts, normalizedDefaultLang)
+
+	var temporalWorker *temporalworker.Worker
+	if *temporalHostPort != "" {
+		drives, err := temporalworker.ParseDrives(*drivesSpec)
+		if err != nil {
+			slog.Error("invalid -drives", "err", err)
+			os.Exit(2)
+		}
+		identity := *temporalIdentity
+		if identity == "" {
+			host, _ := os.Hostname()
+			identity = "transcriber@" + host
+		}
+		maxActivities := *temporalActivities
+		if maxActivities <= 0 {
+			maxActivities = *workers + *remoteWorkers
+		}
+		// Every job in the local queue, HTTP or Temporal, holds or waits for
+		// one of the local pool's workers.
+		slots := &temporalworker.Slots{
+			Capacity: *workers,
+			Max:      maxActivities,
+			LocalActive: func() int {
+				return store.CountActive(func(j *jobs.Job) bool { return !registry.IsRemote(j.Model) })
+			},
+		}
+		temporalWorker, err = temporalworker.Start(ctx, temporalworker.Config{
+			HostPort:  *temporalHostPort,
+			Namespace: *temporalNamespace,
+			TaskQueue: *temporalTaskQueue,
+			Identity:  identity,
+			Slots:     slots,
+		}, &temporalworker.Activities{Jobs: srv, Drives: drives, Slots: slots})
+		if err != nil {
+			slog.Error("temporal worker", "err", err)
+			os.Exit(1)
+		}
+		slog.Info("temporal worker started",
+			"host_port", *temporalHostPort,
+			"namespace", *temporalNamespace,
+			"task_queue", *temporalTaskQueue,
+			"identity", identity,
+			"local_capacity", *workers,
+			"max_activities", maxActivities,
+			"drives", drives,
+		)
+	}
+
 	addr := fmt.Sprintf(":%d", *port)
 	httpSrv := &http.Server{
 		Addr:              addr,
@@ -161,6 +216,13 @@ func main() {
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShutdown()
 	_ = httpSrv.Shutdown(shutdownCtx)
+
+	// Before the pools stop: its activities cancel their jobs, and the pools
+	// must still be running to mark them CANCELED rather than leave them to be
+	// requeued on the next start.
+	if temporalWorker != nil {
+		temporalWorker.Stop()
+	}
 
 	queue.Close()
 	remoteQueue.Close()

@@ -66,6 +66,12 @@ Go code. Server settings come from flags; per-machine paths from env vars.
 | `-log-format`          | `text`       | `text` for human-readable output (dev), `json` for structured logs (prod). The Dockerfile sets `json`                                                                                 |
 | `-scratch-dir`         | _(OS temp)_  | where per-job scratch dirs are created for adapter intermediates (extracted chunk wavs, raw model output). Keep on local disk — chunking writes ~115 MB per hour of audio            |
 | `-keep-work-dirs`      | `false`      | retain per-job scratch dirs after completion, for inspecting a bad transcription. They are large; off by default                                                                     |
+| `-temporal-host-port`  | _(empty)_    | Temporal frontend. When set, the transcriber is a Temporal worker serving bcc-media-flows' `Transcribe` activity (see [Temporal](#temporal)). Empty = off |
+| `-temporal-namespace`  | `default`    | Temporal namespace |
+| `-temporal-task-queue` | `transcribe` | task queue the activity is served on; must match flows' `QueueTranscribe` |
+| `-temporal-identity`   | `transcriber@<hostname>` | worker identity shown in Temporal |
+| `-temporal-activities` | `0`          | cap on Transcribe activities held at once, cloud models included; `<= 0` uses `-workers` + `-remote-workers`. Local-model tasks are further limited by the slot supplier (see [Temporal](#temporal)) |
+| `-drives`              | `isilon=/mnt/isilon,temp=/mnt/temp,filecatalyst=/mnt/filecatalyst` | where each flows drive is mounted on this host; activity paths arrive as drive + relative path |
 
 | Env var             | Default                         | Meaning                                                                                                                                             |
 | ------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -137,6 +143,39 @@ The JSON result includes word-level timestamps. Each segment carries a
 `internal/formats/testdata/golden/transcript.json` for the canonical
 shape — this fixture is the source of truth that every adapter must
 serialize to.
+
+### Temporal
+
+With `-temporal-host-port` set, the transcriber registers as a Temporal worker
+on `-temporal-task-queue` and serves the `Transcribe` activity that
+bcc-media-flows' workflows schedule, so no flows worker sits in between polling
+the HTTP API. The activity's input and output are flows'
+`activities.TranscribeParams` / `TranscribeResponse`; paths are flows'
+`{Drive, Path}` pairs, resolved through `-drives`.
+
+Each activity submits an ordinary job (it shows up in the UI and
+`GET /transcription/jobs`) with format `all`, then heartbeats with the job ID
+until the job ends:
+
+- **Retries** resume the previous attempt's job when it is still in this
+  transcriber's store and queued, running or completed. A failed or canceled
+  job is submitted again.
+- **Job timeout** (`error: "timeout"`) fails the activity with the
+  non-retryable type `TRANSCRIBER_JOB_TIMEOUT`; a job canceled on the
+  transcriber (UI or `DELETE`) fails it with `transcription_canceled`. Bad
+  paths and unknown models fail with `invalid_input`.
+- **Activity timeout or cancel, and shutdown,** cancel the job, so a retry,
+  possibly on another transcriber, is the only run.
+
+**Load balancing.** A custom slot supplier (`internal/temporalworker/slots.go`)
+only lets the worker poll for a task while the local (GPU) pool has a free
+worker, counting every local job queued or running (HTTP ones included), slots
+still polling, and activities that have a task but no job yet. Busy
+transcribers stop polling, so tasks go to idle ones. A cloud-model job stops
+counting against the local pool as soon as it is submitted. One gap: a slot is
+reserved before its long poll (up to about a minute), so HTTP jobs arriving
+during that poll don't revoke it, and that one task can still land on a busy
+transcriber and queue there.
 
 ### ElevenLabs Scribe
 

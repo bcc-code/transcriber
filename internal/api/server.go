@@ -4,7 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"transcriber/internal/jobs"
@@ -47,23 +50,45 @@ func (s *Server) Routes(staticHandler http.Handler) http.Handler {
 	return mux
 }
 
+// ErrInvalidInput marks a submission the caller has to fix; retrying it can't help.
+var ErrInvalidInput = errors.New("invalid input")
+
 func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	var in TranscribeInput
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid body: "+err.Error())
 		return
 	}
-	if in.Path == "" {
-		writeError(w, http.StatusBadRequest, "missing path")
+	stored, created, err := s.Submit(in, r.Header.Get("Idempotency-Key"))
+	switch {
+	case errors.Is(err, ErrInvalidInput):
+		writeError(w, http.StatusBadRequest, strings.TrimPrefix(err.Error(), ErrInvalidInput.Error()+": "))
 		return
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	case !created:
+		writeJSON(w, http.StatusOK, ToDTO(stored))
+		return
+	}
+	writeJSON(w, http.StatusAccepted, ToDTO(stored))
+}
+
+// Submit validates in, fills in the server's defaults and queues the job. A
+// repeated idempotencyKey returns the job it first created, with created false.
+// Errors wrapping ErrInvalidInput are the caller's to fix.
+func (s *Server) Submit(in TranscribeInput, idempotencyKey string) (jobs.Job, bool, error) {
+	invalid := func(msg string) (jobs.Job, bool, error) {
+		return jobs.Job{}, false, fmt.Errorf("%w: %s", ErrInvalidInput, msg)
+	}
+	if in.Path == "" {
+		return invalid("missing path")
 	}
 	if in.OutputPath == "" {
-		writeError(w, http.StatusBadRequest, "missing output_path")
-		return
+		return invalid("missing output_path")
 	}
 	if in.TimeoutSeconds < 0 {
-		writeError(w, http.StatusBadRequest, "timeout_seconds must be >= 0")
-		return
+		return invalid("timeout_seconds must be >= 0")
 	}
 	if in.Priority <= 0 {
 		in.Priority = 1000
@@ -73,13 +98,11 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	if model == "" {
 		def, ok := s.registry.Default()
 		if !ok {
-			writeError(w, http.StatusInternalServerError, "no default model configured")
-			return
+			return jobs.Job{}, false, errors.New("no default model configured")
 		}
 		model = def.ID()
 	} else if _, ok := s.registry.Get(model); !ok {
-		writeError(w, http.StatusBadRequest, "unknown model: "+model)
-		return
+		return invalid("unknown model: " + model)
 	}
 
 	prompt := in.Prompt
@@ -94,7 +117,6 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		language = s.defaultLanguage
 	}
 
-	now := time.Now()
 	job := jobs.Job{
 		ID:             newID(),
 		Path:           in.Path,
@@ -106,20 +128,18 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		Model:          model,
 		Prompt:         prompt,
 		Timeout:        time.Duration(in.TimeoutSeconds) * time.Second,
-		IdempotencyKey: r.Header.Get("Idempotency-Key"),
+		IdempotencyKey: idempotencyKey,
 		Status:         jobs.StatusPending,
-		CreatedAt:      now,
+		CreatedAt:      time.Now(),
 	}
 	if in.SubtitleOptions != nil {
 		job.Subtitle = *in.SubtitleOptions
 	}
 	stored, created := s.store.CreateOrGet(job)
-	if !created {
-		writeJSON(w, http.StatusOK, ToDTO(stored))
-		return
+	if created {
+		s.queueFor(stored.Model).Push(stored.ID, stored.Priority, stored.CreatedAt)
 	}
-	s.queueFor(stored.Model).Push(stored.ID, stored.Priority, stored.CreatedAt)
-	writeJSON(w, http.StatusAccepted, ToDTO(stored))
+	return stored, created, nil
 }
 
 // queueFor picks the queue for a model: cloud adapters run in their own pool so
@@ -142,10 +162,20 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if _, ok := s.store.Get(id); !ok {
+	job, ok := s.Cancel(r.PathValue("id"))
+	if !ok {
 		writeError(w, http.StatusNotFound, "not found")
 		return
+	}
+	writeJSON(w, http.StatusOK, ToDTO(job))
+}
+
+// Cancel stops a running job or drops a queued one, and returns the job as it
+// is afterwards. A running job ends as CANCELED once its worker sees the
+// cancel, which takes a moment. False if there is no such job.
+func (s *Server) Cancel(id string) (jobs.Job, bool) {
+	if _, ok := s.store.Get(id); !ok {
+		return jobs.Job{}, false
 	}
 	if !s.store.Cancel(id) {
 		s.store.Update(id, func(j *jobs.Job) {
@@ -155,8 +185,12 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 			}
 		})
 	}
-	job, _ := s.store.Get(id)
-	writeJSON(w, http.StatusOK, ToDTO(job))
+	return s.store.Get(id)
+}
+
+// Job returns a job's current state.
+func (s *Server) Job(id string) (jobs.Job, bool) {
+	return s.store.Get(id)
 }
 
 func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {

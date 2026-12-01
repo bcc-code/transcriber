@@ -220,6 +220,19 @@ func (s *Store) List() []Job {
 	return out
 }
 
+// CountActive counts queued and running jobs that match, without copying them.
+func (s *Store) CountActive(match func(*Job) bool) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for _, j := range s.jobs {
+		if (j.Status == StatusPending || j.Status == StatusRunning) && match(j) {
+			n++
+		}
+	}
+	return n
+}
+
 // SetCancel registers a cancel func so a later DELETE can kill the subprocess.
 func (s *Store) SetCancel(id string, cancel context.CancelFunc) {
 	s.mu.Lock()
