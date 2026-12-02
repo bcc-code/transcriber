@@ -71,7 +71,9 @@ Go code. Server settings come from flags; per-machine paths from env vars.
 | `-temporal-task-queue` | `transcribe` | task queue the activity is served on; must match flows' `QueueTranscribe` |
 | `-temporal-identity`   | `transcriber@<hostname>` | worker identity shown in Temporal |
 | `-temporal-activities` | `0`          | cap on Transcribe activities held at once, cloud models included; `<= 0` uses `-workers` + `-remote-workers`. Local-model tasks are further limited by the slot supplier (see [Temporal](#temporal)) |
-| `-drives`              | `isilon=/mnt/isilon,temp=/mnt/temp,filecatalyst=/mnt/filecatalyst` | where each flows drive is mounted on this host; activity paths arrive as drive + relative path |
+| `-s3-endpoint`         | (empty)      | S3-compatible API (AWS, Garage, MinIO) for `s3://` paths, e.g. `https://s3.example.com`. Credentials from `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`. Required with `-temporal-host-port`; empty refuses `s3://` paths (see [S3 paths](#s3-paths)) |
+| `-s3-region`           | (empty)      | must match the server's region (Garage: `garage`); empty asks the server |
+| `-download-dir`        | (empty)      | where `s3://` inputs are kept while their job runs; empty uses the job's scratch dir. With the aligner or qwen-asr sidecars, use a directory they mount at the same path |
 
 | Env var             | Default                         | Meaning                                                                                                                                             |
 | ------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -131,6 +133,23 @@ while :; do
 done
 ```
 
+### S3 paths
+
+With `-s3-endpoint` set, `path` and `output_path` may be `s3://bucket/key`
+URLs instead of paths on this host. That way a transcriber can work on files it
+can't mount:
+
+- **`path: "s3://bucket/in/foo.wav"`**: the worker downloads the file when the
+  job starts, transcribes the copy and deletes it when the job ends. The
+  download counts against the job's timeout.
+- **`output_path: "s3://bucket/out/foo"`**: the results are written to the
+  job's scratch dir and uploaded under that prefix with the usual names
+  (`foo.wav.json`, …). `result` and `results` hold their `s3://` URLs.
+
+Local and S3 paths can be mixed in one job. The aligner and qwen-asr sidecars
+read the input by path, so with them set `-download-dir` to a directory they
+mount at the same path (`docker-compose.yml` uses `$STORAGE_PATH/.s3-downloads`).
+
 ### `GET /transcription/job/{id}`
 
 Returns the current job state. `status` is one of `PENDING`, `RUNNING`,
@@ -149,9 +168,21 @@ serialize to.
 With `-temporal-host-port` set, the transcriber registers as a Temporal worker
 on `-temporal-task-queue` and serves the `Transcribe` activity that
 bcc-media-flows' workflows schedule, so no flows worker sits in between polling
-the HTTP API. The activity's input and output are flows'
-`activities.TranscribeParams` / `TranscribeResponse`; paths are flows'
-`{Drive, Path}` pairs, resolved through `-drives`.
+the HTTP API.
+
+The activity works on object storage only, so a transcriber needs no access to
+flows' storage, and `-s3-endpoint` is required. Its input and output are
+flows' `activities.TranscribeParams` / `TranscribeResponse` with `s3://` URLs:
+
+```json
+{"File": "s3://transcriber-temp/run1/a.wav", "DestinationPath": "s3://transcriber-temp/run1", "Language": "no", "Model": ""}
+```
+
+The input is downloaded, and the results are uploaded under `DestinationPath`
+and returned as `JSONPath`, `SRTPath`, `WordsSRTPath` and `TXTPath` URLs (see
+[S3 paths](#s3-paths)). Anything but an `s3://` URL, including a local path or
+flows' old `{Drive, Path}` object, fails with the non-retryable
+`invalid_input`.
 
 Each activity submits an ordinary job (it shows up in the UI and
 `GET /transcription/jobs`) with format `all`, then heartbeats with the job ID

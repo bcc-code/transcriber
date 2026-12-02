@@ -5,10 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 
@@ -31,23 +32,51 @@ func (a *blockingAdapter) Transcribe(ctx context.Context, _ transcriber.Request,
 	return nil, ctx.Err()
 }
 
+// bucket is an in-memory object store.
+type bucket struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+}
+
+func (b *bucket) Download(_ context.Context, src, dst string) error {
+	b.mu.Lock()
+	body, ok := b.objects[src]
+	b.mu.Unlock()
+	if !ok {
+		return errors.New("download " + src + ": no such file")
+	}
+	return os.WriteFile(dst, body, 0o644)
+}
+
+func (b *bucket) Upload(_ context.Context, src, dst string) error {
+	body, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.objects[dst] = body
+	return nil
+}
+
+func (b *bucket) has(url string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.objects[url]
+	return ok
+}
+
 type fixture struct {
 	srv     *api.Server
 	store   *jobs.Store
 	acts    *Activities
-	root    string
+	bucket  *bucket
 	blocked *blockingAdapter
 }
 
 func newFixture(t *testing.T, jobTimeout time.Duration) *fixture {
 	t.Helper()
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "temp", "in"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "temp", "in", "a.wav"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	objects := &bucket{objects: map[string][]byte{"s3://staging/in/a.wav": []byte("x")}}
 
 	blocked := &blockingAdapter{started: make(chan struct{})}
 	registry := transcriber.NewRegistry("stub")
@@ -60,7 +89,7 @@ func newFixture(t *testing.T, jobTimeout time.Duration) *fixture {
 	notifier := callback.NewNotifier(1, 8)
 	notifier.Start(ctx)
 	pool := worker.New(1, store, queue, registry, notifier, func(j jobs.Job) any { return api.ToDTO(j) },
-		worker.Config{Name: "test", DefaultTimeout: jobTimeout, ScratchRoot: t.TempDir()})
+		worker.Config{Name: "test", DefaultTimeout: jobTimeout, ScratchRoot: t.TempDir(), Objects: objects})
 	pool.Start(ctx)
 	t.Cleanup(func() {
 		queue.Close()
@@ -70,13 +99,13 @@ func newFixture(t *testing.T, jobTimeout time.Duration) *fixture {
 	})
 
 	srv := api.NewServer(store, queue, nil, registry, transcriber.DefaultPrompts{}, "")
+	srv.EnableS3()
 	return &fixture{
-		srv:   srv,
-		store: store,
-		root:  root,
+		srv:    srv,
+		store:  store,
+		bucket: objects,
 		acts: &Activities{
 			Jobs:         srv,
-			Drives:       Drives{"temp": filepath.Join(root, "temp"), "isilon": filepath.Join(root, "isilon")},
 			PollInterval: 20 * time.Millisecond,
 		},
 		blocked: blocked,
@@ -85,8 +114,8 @@ func newFixture(t *testing.T, jobTimeout time.Duration) *fixture {
 
 func params(model string) Params {
 	return Params{
-		File:            Path{Drive: "temp", Path: "in/a.wav"},
-		DestinationPath: Path{Drive: "temp", Path: "out"},
+		File:            "s3://staging/in/a.wav",
+		DestinationPath: "s3://staging/out",
 		Language:        "no",
 		Model:           model,
 	}
@@ -111,7 +140,7 @@ func isNonRetryable(err error) bool {
 	return errors.As(err, &appErr) && appErr.NonRetryable()
 }
 
-func TestTranscribeWritesTranscriptsAndReturnsDrivePaths(t *testing.T) {
+func TestTranscribeUploadsTranscriptsAndReturnsTheirURLs(t *testing.T) {
 	f := newFixture(t, 0)
 	env := newEnv(t, f.acts)
 
@@ -124,32 +153,34 @@ func TestTranscribeWritesTranscriptsAndReturnsDrivePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Response{
-		JSONPath:     Path{Drive: "temp", Path: "out/a.wav.json"},
-		SRTPath:      Path{Drive: "temp", Path: "out/a.wav.srt"},
-		WordsSRTPath: Path{Drive: "temp", Path: "out/a.wav.words.srt"},
-		TXTPath:      Path{Drive: "temp", Path: "out/a.wav.txt"},
+		JSONPath:     "s3://staging/out/a.wav.json",
+		SRTPath:      "s3://staging/out/a.wav.srt",
+		WordsSRTPath: "s3://staging/out/a.wav.words.srt",
+		TXTPath:      "s3://staging/out/a.wav.txt",
 		Model:        "stub",
 	}
 	if got != want {
 		t.Fatalf("got %+v\nwant %+v", got, want)
 	}
-	if _, err := os.Stat(filepath.Join(f.root, "temp", "out", "a.wav.json")); err != nil {
-		t.Fatal(err)
+	for _, url := range []string{want.JSONPath, want.SRTPath, want.WordsSRTPath, want.TXTPath} {
+		if !f.bucket.has(url) {
+			t.Errorf("%s was not uploaded", url)
+		}
 	}
 }
 
 // The wire format is flows' activities.TranscribeParams/TranscribeResponse.
-func TestWireFormatMatchesFlows(t *testing.T) {
+func TestWireFormat(t *testing.T) {
 	var p Params
-	in := `{"File":{"Drive":"temp","Path":"workflows/x/a.wav"},"DestinationPath":{"Drive":"temp","Path":"workflows/x"},"Language":"no","Model":""}`
+	in := `{"File":"s3://staging/x/a.wav","DestinationPath":"s3://staging/x","Language":"no","Model":""}`
 	if err := json.Unmarshal([]byte(in), &p); err != nil {
 		t.Fatal(err)
 	}
-	if p.File != (Path{Drive: "temp", Path: "workflows/x/a.wav"}) || p.Language != "no" {
+	if p.File != "s3://staging/x/a.wav" || p.DestinationPath != "s3://staging/x" || p.Language != "no" {
 		t.Fatalf("decoded %+v", p)
 	}
 
-	out, _ := json.Marshal(Response{JSONPath: Path{"temp", "a.json"}, NoSpeech: true})
+	out, _ := json.Marshal(Response{JSONPath: "s3://staging/x/a.json", NoSpeech: true})
 	var m map[string]any
 	_ = json.Unmarshal(out, &m)
 	for _, key := range []string{"JSONPath", "SRTPath", "WordsSRTPath", "TXTPath", "NoSpeech"} {
@@ -159,15 +190,64 @@ func TestWireFormatMatchesFlows(t *testing.T) {
 	}
 }
 
-func TestTranscribeRejectsUnknownDrive(t *testing.T) {
+func TestTranscribeRejectsAnythingButS3(t *testing.T) {
+	for name, edit := range map[string]func(*Params){
+		"local input":       func(p *Params) { p.File = "/mnt/temp/in/a.wav" },
+		"local destination": func(p *Params) { p.DestinationPath = "/mnt/temp/out" },
+		"bucket as input":   func(p *Params) { p.File = "s3://staging" },
+		"no bucket":         func(p *Params) { p.DestinationPath = "s3:///out" },
+		"empty":             func(p *Params) { p.File = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, 0)
+			env := newEnv(t, f.acts)
+			p := params("")
+			edit(&p)
+			_, err := env.ExecuteActivity(f.acts.Transcribe, p)
+			if applicationErrorType(err) != ErrorTypeInvalid || !isNonRetryable(err) {
+				t.Fatalf("got %v, want non-retryable %s", err, ErrorTypeInvalid)
+			}
+			if n := len(f.store.List()); n != 0 {
+				t.Fatalf("%d jobs submitted, want none", n)
+			}
+		})
+	}
+}
+
+// flows' old {Drive, Path} input must fail once, as invalid input, not with
+// a decode error that Temporal retries until the attempts run out.
+func TestTranscribeRefusesTheOldDrivePathInput(t *testing.T) {
 	f := newFixture(t, 0)
 	env := newEnv(t, f.acts)
-
-	p := params("")
-	p.File.Drive = "lucid"
-	_, err := env.ExecuteActivity(f.acts.Transcribe, p)
+	old := map[string]any{
+		"File":            map[string]string{"Drive": "temp", "Path": "x/a.wav"},
+		"DestinationPath": map[string]string{"Drive": "temp", "Path": "x"},
+		"Language":        "no",
+	}
+	// As the worker does: flows' payload decoded by the default data converter.
+	dc := converter.GetDefaultDataConverter()
+	payloads, err := dc.ToPayloads(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p Params
+	if err := dc.FromPayloads(payloads, &p); err != nil {
+		t.Fatalf("decoding the old input must not fail (that error would be retried): %v", err)
+	}
+	_, err = env.ExecuteActivity(f.acts.Transcribe, p)
 	if applicationErrorType(err) != ErrorTypeInvalid || !isNonRetryable(err) {
 		t.Fatalf("got %v, want non-retryable %s", err, ErrorTypeInvalid)
+	}
+}
+
+func TestTranscribeFailsWhenTheInputIsMissing(t *testing.T) {
+	f := newFixture(t, 0)
+	env := newEnv(t, f.acts)
+	p := params("")
+	p.File = "s3://staging/in/missing.wav"
+	_, err := env.ExecuteActivity(f.acts.Transcribe, p)
+	if err == nil {
+		t.Fatal("want an error")
 	}
 }
 
@@ -184,8 +264,8 @@ func TestTranscribeRejectsUnknownModel(t *testing.T) {
 func TestTranscribeResumesPreviousAttemptsJob(t *testing.T) {
 	f := newFixture(t, 0)
 	prev, _, err := f.srv.Submit(api.TranscribeInput{
-		Path:       filepath.Join(f.root, "temp", "in", "a.wav"),
-		OutputPath: filepath.Join(f.root, "temp", "out"),
+		Path:       "s3://staging/in/a.wav",
+		OutputPath: "s3://staging/out",
 		Format:     "all",
 	}, "earlier-attempt")
 	if err != nil {

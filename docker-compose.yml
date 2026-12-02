@@ -46,17 +46,25 @@ services:
       - "-retention=${RETENTION:-168h}"
       - "-log-format=${LOG_FORMAT:-json}"
       # bcc-media-flows' Transcribe activity, served straight from Temporal.
-      # Empty TEMPORAL_HOST_PORT leaves it off. Every mount named in DRIVES must
-      # be visible in the container at that path (see volumes below).
+      # Empty TEMPORAL_HOST_PORT leaves it off. Its files are in S3 only, so it
+      # needs S3_ENDPOINT below.
       - "-temporal-host-port=${TEMPORAL_HOST_PORT:-}"
       - "-temporal-namespace=${TEMPORAL_NAMESPACE:-default}"
       - "-temporal-task-queue=${TEMPORAL_TASK_QUEUE:-transcribe}"
       - "-temporal-identity=${TEMPORAL_IDENTITY:-}"
       - "-temporal-activities=${TEMPORAL_ACTIVITIES:-0}"
-      - "-drives=${DRIVES:-isilon=/mnt/isilon,temp=/mnt/temp,filecatalyst=/mnt/filecatalyst}"
+      # s3://bucket/key paths: the Temporal activity's only kind, and allowed in
+      # HTTP jobs. Empty S3_ENDPOINT refuses them. Inputs are downloaded under STORAGE_PATH so the aligner and
+      # qwen-asr, which open them by path, see them too.
+      - "-s3-endpoint=${S3_ENDPOINT:-}"
+      - "-s3-region=${S3_REGION:-}"
+      - "-download-dir=${STORAGE_PATH:-/mnt/storage}/.s3-downloads"
 
     # Optional ElevenLabs Scribe backend; registered only when the key is set.
     environment:
+      # Credentials for S3_ENDPOINT.
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
       ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}
       ELEVENLABS_DEFAULT_MODEL: ${ELEVENLABS_DEFAULT_MODEL:-}
       # Optional OpenRouter backends; registered only when the key is set.

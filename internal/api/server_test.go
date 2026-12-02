@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,5 +33,30 @@ func TestCreateJobRoutesRemoteModelsToRemoteQueue(t *testing.T) {
 	// "" (default) and "local" go local; "cloud" and its alias go remote.
 	if local.Len() != 2 || remote.Len() != 2 {
 		t.Errorf("local=%d remote=%d, want 2 and 2", local.Len(), remote.Len())
+	}
+}
+
+func TestSubmitS3Paths(t *testing.T) {
+	registry := transcriber.NewRegistry("stub")
+	registry.Register(stub.New("stub", "Stub"))
+	srv := NewServer(jobs.NewStore(0), jobs.NewQueue(), nil, registry, transcriber.DefaultPrompts{}, "")
+
+	in := TranscribeInput{Path: "s3://bucket/a.wav", OutputPath: "s3://bucket/out"}
+	if _, _, err := srv.Submit(in, ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("without an S3 endpoint: got %v, want invalid input", err)
+	}
+
+	srv.EnableS3()
+	if _, _, err := srv.Submit(in, ""); err != nil {
+		t.Fatalf("with S3: %v", err)
+	}
+	for _, bad := range []TranscribeInput{
+		{Path: "s3://bucket", OutputPath: "/out"},
+		{Path: "s3:///a.wav", OutputPath: "/out"},
+		{Path: "/in.wav", OutputPath: "s3://"},
+	} {
+		if _, _, err := srv.Submit(bad, ""); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("%+v: got %v, want invalid input", bad, err)
+		}
 	}
 }

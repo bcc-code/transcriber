@@ -15,6 +15,7 @@ import (
 	"transcriber/internal/callback"
 	"transcriber/internal/formats"
 	"transcriber/internal/jobs"
+	"transcriber/internal/objstore"
 	"transcriber/internal/transcriber"
 )
 
@@ -35,6 +36,20 @@ type Config struct {
 	// KeepWorkDirs retains per-job scratch directories after the job finishes,
 	// for inspecting a bad transcription. Off by default: they are large.
 	KeepWorkDirs bool
+
+	// Objects fetches s3:// inputs and stores s3:// outputs. Nil fails such jobs.
+	Objects ObjectStore
+
+	// DownloadDir holds s3:// inputs while their job runs; empty uses the
+	// job's work dir. Sidecars (aligner, qwen-asr) open the input by path, so
+	// with them it must be on storage they mount at the same path.
+	DownloadDir string
+}
+
+// ObjectStore moves files between local disk and s3:// URLs.
+type ObjectStore interface {
+	Download(ctx context.Context, src, dst string) error
+	Upload(ctx context.Context, src, dst string) error
 }
 
 // Pool is a fixed-size worker pool that runs jobs through the configured adapter.
@@ -152,14 +167,7 @@ func (p *Pool) runJob(parent context.Context, id string, log *slog.Logger) {
 		})
 	}
 
-	req := transcriber.Request{
-		InputPath: job.Path,
-		Language:  job.Language,
-		WorkDir:   workDir,
-		Prompt:    job.Prompt,
-	}
-
-	res, err := adapter.Transcribe(ctx, req, onProgress)
+	res, err := p.transcribe(ctx, adapter, job, workDir, onProgress)
 	if err != nil {
 		if parent.Err() != nil {
 			// The process is shutting down; the job itself wasn't canceled.
@@ -186,12 +194,25 @@ func (p *Pool) runJob(parent context.Context, id string, log *slog.Logger) {
 	noSpeech := !res.Transcription.HasSpeech()
 
 	wantFormats := formats.Parse(job.Format)
+	// Also right for s3:// paths: the base is the key's last element.
 	basename := filepath.Base(job.Path)
+	// s3:// outputs are written to the work dir first and uploaded from there.
+	outDir := job.OutputPath
+	if objstore.IsURL(job.OutputPath) {
+		outDir = filepath.Join(workDir, "output")
+	}
 	primary := ""
 	written := make([]string, 0, len(wantFormats))
 	for _, f := range wantFormats {
-		path, err := formats.Write(f, res.Transcription, job.OutputPath, basename, job.Subtitle)
+		path, err := formats.Write(f, res.Transcription, outDir, basename, job.Subtitle)
+		if err == nil && outDir != job.OutputPath {
+			path, err = p.upload(ctx, path, job.OutputPath)
+		}
 		if err != nil {
+			if parent.Err() != nil {
+				log.Info("job interrupted by shutdown; will restart", "id", id)
+				return
+			}
 			p.markFailed(id, fmt.Errorf("write %s: %w", f, err))
 			p.fireCallback(id)
 			return
@@ -214,6 +235,80 @@ func (p *Pool) runJob(parent context.Context, id string, log *slog.Logger) {
 	})
 	log.Info("job completed", "id", id, "duration", endedAt.Sub(startedAt), "no_speech", noSpeech)
 	p.fireCallback(id)
+}
+
+// transcribe runs the adapter on the job's input, fetching it first when it is
+// an s3:// URL. The fetched copy is removed when the adapter is done.
+func (p *Pool) transcribe(ctx context.Context, adapter transcriber.Transcriber, job jobs.Job, workDir string, onProgress func(float64)) (*transcriber.Result, error) {
+	input := job.Path
+	if objstore.IsURL(job.Path) {
+		local, cleanup, err := p.fetch(ctx, job, workDir)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+		input = local
+	}
+	return adapter.Transcribe(ctx, transcriber.Request{
+		InputPath: input,
+		Language:  job.Language,
+		WorkDir:   workDir,
+		Prompt:    job.Prompt,
+	}, onProgress)
+}
+
+func (p *Pool) fetch(ctx context.Context, job jobs.Job, workDir string) (string, func(), error) {
+	if p.cfg.Objects == nil {
+		return "", nil, errors.New("input is an s3:// URL but no S3 endpoint is configured")
+	}
+	src, err := objstore.Parse(job.Path)
+	if err != nil {
+		return "", nil, err
+	}
+	dir, cleanup := workDir, func() {}
+	if p.cfg.DownloadDir != "" {
+		if err := os.MkdirAll(p.cfg.DownloadDir, 0o755); err != nil {
+			return "", nil, fmt.Errorf("download dir: %w", err)
+		}
+		if dir, err = os.MkdirTemp(p.cfg.DownloadDir, "job-"+safeName(job.ID)+"-"); err != nil {
+			return "", nil, fmt.Errorf("download dir: %w", err)
+		}
+		cleanup = func() {
+			if err := os.RemoveAll(dir); err != nil {
+				slog.Warn("download cleanup failed", "id", job.ID, "dir", dir, "err", err)
+			}
+		}
+	}
+	// MkdirTemp makes it 0700; sidecars running as other users must get in.
+	if err := os.Chmod(dir, 0o755); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	local := filepath.Join(dir, safeName(src.Base()))
+	started := time.Now()
+	if err := p.cfg.Objects.Download(ctx, job.Path, local); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	slog.Info("fetched input", "id", job.ID, "src", job.Path, "took", time.Since(started).Round(time.Millisecond))
+	return local, cleanup, nil
+}
+
+// upload stores a written result under the job's s3:// output prefix and
+// returns its URL.
+func (p *Pool) upload(ctx context.Context, local, prefix string) (string, error) {
+	if p.cfg.Objects == nil {
+		return "", errors.New("output_path is an s3:// URL but no S3 endpoint is configured")
+	}
+	base, err := objstore.Parse(prefix)
+	if err != nil {
+		return "", err
+	}
+	dst := base.Join(filepath.Base(local)).String()
+	if err := p.cfg.Objects.Upload(ctx, local, dst); err != nil {
+		return "", err
+	}
+	return dst, nil
 }
 
 // newWorkDir allocates per-job scratch space and returns a cleanup func that

@@ -16,6 +16,7 @@ import (
 	"transcriber/internal/api"
 	"transcriber/internal/callback"
 	"transcriber/internal/jobs"
+	"transcriber/internal/objstore"
 	"transcriber/internal/temporalworker"
 	"transcriber/internal/transcriber"
 	"transcriber/internal/version"
@@ -38,12 +39,14 @@ func main() {
 	logFormat := flag.String("log-format", "text", "log handler: text (human-readable, dev) or json (structured, prod)")
 	scratchDir := flag.String("scratch-dir", "", "directory for per-job scratch space (extracted audio chunks, raw model output); empty uses the OS temp dir. Keep this on local disk, not network storage")
 	keepWorkDirs := flag.Bool("keep-work-dirs", false, "retain per-job scratch directories after completion for debugging; they are large (~115 MB per hour of audio)")
-	temporalHostPort := flag.String("temporal-host-port", "", "Temporal frontend (host:port). When set, the transcriber serves bcc-media-flows' Transcribe activity itself; empty disables Temporal")
+	temporalHostPort := flag.String("temporal-host-port", "", "Temporal frontend (host:port). When set, the transcriber serves bcc-media-flows' Transcribe activity itself, on s3:// files only (needs -s3-endpoint); empty disables Temporal")
 	temporalNamespace := flag.String("temporal-namespace", "default", "Temporal namespace")
 	temporalTaskQueue := flag.String("temporal-task-queue", "transcribe", "Temporal task queue the Transcribe activity is served on")
 	temporalIdentity := flag.String("temporal-identity", "", "worker identity shown in Temporal; empty uses transcriber@<hostname>")
 	temporalActivities := flag.Int("temporal-activities", 0, "cap on Transcribe activities held at once, cloud models included; local-model tasks are only taken while the local pool has a free worker. <= 0 uses -workers + -remote-workers")
-	drivesSpec := flag.String("drives", "isilon=/mnt/isilon,temp=/mnt/temp,filecatalyst=/mnt/filecatalyst", "where each bcc-media-flows drive is mounted here, as name=/mount,...; used to resolve the paths in Temporal activities")
+	s3Endpoint := flag.String("s3-endpoint", "", "S3-compatible API (e.g. https://s3.example.com) for s3://bucket/key paths; credentials from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY. Required with -temporal-host-port; empty refuses s3:// paths")
+	s3Region := flag.String("s3-region", "", "S3 region; must match the server's (Garage: garage). Empty asks the server")
+	downloadDir := flag.String("download-dir", "", "where s3:// inputs are kept while their job runs; empty uses the job's scratch dir. The aligner and qwen-asr sidecars open inputs by path, so with them use a directory they mount at the same path")
 	whisperNoGPU := flag.Bool("whispercpp-no-gpu", false, "pass `-ng` to whisper-cli, forcing the CPU backend (use on hosts without a real GPU, e.g. Docker-on-Mac)")
 	flag.Parse()
 
@@ -101,6 +104,17 @@ func main() {
 
 	notifier.Start(ctx)
 
+	var objects worker.ObjectStore
+	if *s3Endpoint != "" {
+		client, err := objstore.New(objstore.Config{Endpoint: *s3Endpoint, Region: *s3Region})
+		if err != nil {
+			slog.Error("invalid -s3-endpoint", "err", err)
+			os.Exit(2)
+		}
+		objects = client
+		slog.Info("s3 paths enabled", "endpoint", *s3Endpoint, "region", *s3Region, "download_dir", *downloadDir)
+	}
+
 	toDTO := func(j jobs.Job) any { return api.ToDTO(j) }
 	poolCfg := func(name string) worker.Config {
 		return worker.Config{
@@ -108,6 +122,8 @@ func main() {
 			DefaultTimeout: *jobTimeout,
 			ScratchRoot:    *scratchDir,
 			KeepWorkDirs:   *keepWorkDirs,
+			Objects:        objects,
+			DownloadDir:    *downloadDir,
 		}
 	}
 	// Local models compete for the GPU; cloud models only wait on a remote API,
@@ -129,12 +145,14 @@ func main() {
 	remotePool.Start(ctx)
 
 	srv := api.NewServer(store, queue, remoteQueue, registry, defaultPrompts, normalizedDefaultLang)
+	if objects != nil {
+		srv.EnableS3()
+	}
 
 	var temporalWorker *temporalworker.Worker
 	if *temporalHostPort != "" {
-		drives, err := temporalworker.ParseDrives(*drivesSpec)
-		if err != nil {
-			slog.Error("invalid -drives", "err", err)
+		if objects == nil {
+			slog.Error("-temporal-host-port needs -s3-endpoint: the Transcribe activity reads and writes s3:// files only")
 			os.Exit(2)
 		}
 		identity := *temporalIdentity
@@ -155,13 +173,14 @@ func main() {
 				return store.CountActive(func(j *jobs.Job) bool { return !registry.IsRemote(j.Model) })
 			},
 		}
+		var err error
 		temporalWorker, err = temporalworker.Start(ctx, temporalworker.Config{
 			HostPort:  *temporalHostPort,
 			Namespace: *temporalNamespace,
 			TaskQueue: *temporalTaskQueue,
 			Identity:  identity,
 			Slots:     slots,
-		}, &temporalworker.Activities{Jobs: srv, Drives: drives, Slots: slots})
+		}, &temporalworker.Activities{Jobs: srv, Slots: slots})
 		if err != nil {
 			slog.Error("temporal worker", "err", err)
 			os.Exit(1)
@@ -173,7 +192,6 @@ func main() {
 			"identity", identity,
 			"local_capacity", *workers,
 			"max_activities", maxActivities,
-			"drives", drives,
 		)
 	}
 

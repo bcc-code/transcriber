@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"transcriber/internal/jobs"
+	"transcriber/internal/objstore"
 	"transcriber/internal/transcriber"
 	"transcriber/internal/version"
 )
@@ -22,11 +23,16 @@ type Server struct {
 	registry        *transcriber.Registry
 	defaultPrompts  transcriber.DefaultPrompts
 	defaultLanguage string
+	s3              bool // s3:// paths can be fetched and stored
 }
 
 func NewServer(store *jobs.Store, queue, remoteQueue *jobs.Queue, registry *transcriber.Registry, defaultPrompts transcriber.DefaultPrompts, defaultLanguage string) *Server {
 	return &Server{store: store, queue: queue, remoteQueue: remoteQueue, registry: registry, defaultPrompts: defaultPrompts, defaultLanguage: defaultLanguage}
 }
+
+// EnableS3 lets jobs use s3:// URLs for path and output_path. Without it they
+// are refused, since no worker could fetch them.
+func (s *Server) EnableS3() { s.s3 = true }
 
 // Routes mounts staticHandler at "/" when non-nil; API patterns take precedence.
 func (s *Server) Routes(staticHandler http.Handler) http.Handler {
@@ -86,6 +92,21 @@ func (s *Server) Submit(in TranscribeInput, idempotencyKey string) (jobs.Job, bo
 	}
 	if in.OutputPath == "" {
 		return invalid("missing output_path")
+	}
+	for field, value := range map[string]string{"path": in.Path, "output_path": in.OutputPath} {
+		if !objstore.IsURL(value) {
+			continue
+		}
+		if !s.s3 {
+			return invalid(field + " is an s3:// URL but this transcriber has no S3 endpoint configured")
+		}
+		u, err := objstore.Parse(value)
+		if err != nil {
+			return invalid(field + ": " + err.Error())
+		}
+		if field == "path" && u.Key == "" {
+			return invalid("path names a bucket, not a file")
+		}
 	}
 	if in.TimeoutSeconds < 0 {
 		return invalid("timeout_seconds must be >= 0")

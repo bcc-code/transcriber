@@ -1,10 +1,15 @@
 // Package temporalworker lets bcc-media-flows run transcriptions as a Temporal
 // activity served by the transcriber itself, so no flows worker has to sit
 // between Temporal and the HTTP API polling for the result.
+//
+// The activity only takes files in object storage: the input is an s3:// URL
+// and the results are uploaded under an s3:// prefix, so a transcriber needs
+// no access to flows' storage. Local paths are refused.
 package temporalworker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,6 +21,7 @@ import (
 	"transcriber/internal/api"
 	"transcriber/internal/formats"
 	"transcriber/internal/jobs"
+	"transcriber/internal/objstore"
 )
 
 // ActivityName is what flows' workflows schedule and record in their history.
@@ -33,19 +39,37 @@ const (
 
 // Params is flows' activities.TranscribeParams. Field names are the wire format.
 type Params struct {
-	File            Path
-	DestinationPath Path
+	// File is the input, s3://bucket/key.
+	File URL
+	// DestinationPath is the s3://bucket/prefix the results are uploaded under.
+	DestinationPath URL
 	Language        string
 	Model           string
 }
 
-// Response is flows' activities.TranscribeResponse. flows can't decode a Path
-// with an empty Drive, so every path is always set.
+// URL is an s3:// URL on the wire. A value that isn't a JSON string, such as
+// flows' old {Drive, Path} object, is kept as its raw JSON so the activity
+// refuses it as invalid input. Failing to decode it instead would be a
+// retryable error, retried until the attempts run out.
+type URL string
+
+func (u *URL) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		*u = URL(s)
+		return nil
+	}
+	*u = URL(b)
+	return nil
+}
+
+// Response is flows' activities.TranscribeResponse: the s3:// URLs of the
+// results, every one always set.
 type Response struct {
-	JSONPath     Path
-	SRTPath      Path
-	WordsSRTPath Path
-	TXTPath      Path
+	JSONPath     string
+	SRTPath      string
+	WordsSRTPath string
+	TXTPath      string
 	Model        string `json:",omitempty"`
 	NoSpeech     bool   `json:",omitempty"`
 }
@@ -59,8 +83,8 @@ type Jobs interface {
 }
 
 type Activities struct {
-	Jobs   Jobs
-	Drives Drives
+	// Jobs must accept s3:// paths (api.Server.EnableS3).
+	Jobs Jobs
 	// PollInterval is how often the job is checked and the activity heartbeats.
 	PollInterval time.Duration
 	// Slots, when set, is the worker's activity slot supplier, told once the
@@ -79,16 +103,14 @@ type heartbeat struct {
 func (a *Activities) Transcribe(ctx context.Context, in Params) (*Response, error) {
 	log := activity.GetLogger(ctx)
 
-	input, err := a.Drives.Local(in.File)
-	if err != nil {
-		return nil, temporal.NewNonRetryableApplicationError("input file: "+err.Error(), ErrorTypeInvalid, err)
+	if err := checkS3(string(in.File), true); err != nil {
+		return nil, temporal.NewNonRetryableApplicationError("File: "+err.Error(), ErrorTypeInvalid, err)
 	}
-	output, err := a.Drives.Local(in.DestinationPath)
-	if err != nil {
-		return nil, temporal.NewNonRetryableApplicationError("destination: "+err.Error(), ErrorTypeInvalid, err)
+	if err := checkS3(string(in.DestinationPath), false); err != nil {
+		return nil, temporal.NewNonRetryableApplicationError("DestinationPath: "+err.Error(), ErrorTypeInvalid, err)
 	}
 
-	job, err := a.resumeOrSubmit(ctx, in, input, output)
+	job, err := a.resumeOrSubmit(ctx, in)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +138,7 @@ func (a *Activities) Transcribe(ctx context.Context, in Params) (*Response, erro
 
 // resumeOrSubmit picks up the previous attempt's job when it is still in this
 // store and worth waiting for, and submits a new one otherwise.
-func (a *Activities) resumeOrSubmit(ctx context.Context, in Params, input, output string) (jobs.Job, error) {
+func (a *Activities) resumeOrSubmit(ctx context.Context, in Params) (jobs.Job, error) {
 	log := activity.GetLogger(ctx)
 
 	if prev := previousJobID(ctx); prev != "" {
@@ -139,8 +161,8 @@ func (a *Activities) resumeOrSubmit(ctx context.Context, in Params, input, outpu
 	}
 
 	job, _, err := a.Jobs.Submit(api.TranscribeInput{
-		Path:       input,
-		OutputPath: output,
+		Path:       string(in.File),
+		OutputPath: string(in.DestinationPath),
 		Language:   in.Language,
 		Model:      in.Model,
 		Format:     "all",
@@ -149,6 +171,21 @@ func (a *Activities) resumeOrSubmit(ctx context.Context, in Params, input, outpu
 		return jobs.Job{}, temporal.NewNonRetryableApplicationError(err.Error(), ErrorTypeInvalid, err)
 	}
 	return job, err
+}
+
+// checkS3 accepts only s3:// URLs; file says the URL must name an object.
+func checkS3(value string, file bool) error {
+	if !objstore.IsURL(value) {
+		return fmt.Errorf("want an %sbucket/key URL, got %q", objstore.Scheme, value)
+	}
+	u, err := objstore.Parse(value)
+	if err != nil {
+		return err
+	}
+	if file && u.Key == "" {
+		return fmt.Errorf("%s names a bucket, not a file", value)
+	}
+	return nil
 }
 
 func previousJobID(ctx context.Context) string {
@@ -250,17 +287,15 @@ func (a *Activities) response(job jobs.Job) (*Response, error) {
 	}
 
 	var errs []error
-	path := func(format string) Path {
-		local, ok := byFormat[format]
-		if !ok {
+	path := func(format string) string {
+		url, ok := byFormat[format]
+		switch {
+		case !ok:
 			errs = append(errs, fmt.Errorf("transcriber wrote no %s file", format))
-			return Path{}
+		case !objstore.IsURL(url):
+			errs = append(errs, fmt.Errorf("%s result %s was not uploaded", format, url))
 		}
-		p, err := a.Drives.FromLocal(local)
-		if err != nil {
-			errs = append(errs, err)
-		}
-		return p
+		return url
 	}
 	response := &Response{
 		JSONPath:     path(formats.JSON),

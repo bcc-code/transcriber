@@ -55,7 +55,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/TranscribeJob" }
         "400":
-          description: Validation error (missing `path`/`output_path`, unknown `model`, negative `timeout_seconds`, malformed JSON).
+          description: Validation error (missing `path`/`output_path`, `s3://` path without an S3 endpoint, unknown `model`, negative `timeout_seconds`, malformed JSON).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -221,11 +221,16 @@ components:
       properties:
         path:
           type: string
-          description: Server-local path to the input audio/video file.
+          description: |
+            Server-local path to the input audio/video file, or an
+            `s3://bucket/key` URL when the server has an S3 endpoint configured.
           example: /mnt/storage/in/episode-42.mp3
         output_path:
           type: string
-          description: Server-local directory where transcript files are written.
+          description: |
+            Server-local directory where transcript files are written, or an
+            `s3://bucket/prefix` they are uploaded under when the server has
+            an S3 endpoint configured.
           example: /mnt/storage/out/episode-42/
         language:
           type: string
